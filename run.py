@@ -15,10 +15,6 @@ from reinforce_baselines import NoBaseline, ExponentialBaseline, CriticBaseline,
 from nets.attention_model import AttentionModel
 from nets.pointer_network import PointerNetwork, CriticNetworkLSTM
 from utils import torch_load_cpu, load_problem
-# 释放 GPU 缓存
-torch.cuda.empty_cache()
-# 指定空闲 GPU
-os.environ["CUDA_VISIBLE_DEVICES"] = "2"
 
 def run(opts):
     # 打印运行参数
@@ -82,7 +78,8 @@ def run(opts):
         checkpoint_encoder=opts.checkpoint_encoder,
         shrink_size=opts.shrink_size,
         wo_time=opts.wo_time,
-        rnn_time=opts.rnn_time
+        rnn_time=opts.rnn_time,
+        lambda_dim=2
     ).to(opts.device)
 
     # 使用要加载的参数覆盖模型参数

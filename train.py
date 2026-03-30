@@ -20,24 +20,18 @@ def get_inner_model(model):
     """
     return model.module if isinstance(model, DataParallel) else model
 
-# === 验证函数 ===
 def validate(model, dataset, opts):
-    """验证模型性能，计算平均成本。
-    - model: AttentionModel 实例
-    - dataset: 验证数据集
-    - opts: 配置选项（包含设备、批次大小等）
-    - 返回: 平均成本
-    """
+    """验证模型性能，使用固定 lambda=[0.5, 0.5] 评估标量化成本。"""
     print('Validating...')
-    cost = rollout(model, dataset, opts)  # 执行 rollout 评估
+    cost = rollout(model, dataset, opts)
     if model.is_agh:
-        cost = cost.sum(1)  # AGH：对所有车队成本求和
-    avg_cost = cost.mean()  # 计算平均成本
+        cost = cost.sum(1)
+    avg_cost = cost.mean()
     print('Validation overall avg_cost: {} +- {}'.format(avg_cost, torch.std(cost) / math.sqrt(len(cost))))
     return avg_cost
 
-# === Rollout 评估 ===
-def rollout(model, dataset, opts):
+def rollout(model, dataset, opts, lambda_vector=None):
+    """Rollout 评估，支持传入 lambda_vector 用于多目标标量化。"""
     set_decode_type(model, "greedy")
     model.eval()
 
@@ -49,12 +43,19 @@ def rollout(model, dataset, opts):
             bat_tw_left = bat['arrival'].repeat(len(model.fleet_info['next_duration']) + 1, 1, 1).to(opts.device)
             bat_tw_right = bat['departure']
             need = bat['need']
+            bs = bat['loc'].size(0)
+
+            # Note: validation uses Tchebycheff scalarization with equal preference λ=[0.5, 0.5]
+            if lambda_vector is None:
+                lv = torch.tensor([[0.5, 0.5]], device=opts.device).expand(bs, -1)
+            else:
+                lv = lambda_vector.to(opts.device)
+                if lv.dim() == 1:
+                    lv = lv.unsqueeze(0).expand(bs, -1)
 
             for f in model.fleet_info['order']:
-                # print(f"fleet {f}")
-                # 使用 type_as 保持与 bat['loc'] 同设备
                 next_duration = torch.tensor(model.fleet_info['next_duration'][model.fleet_info['precedence'][f]]) \
-                    .repeat(bat['loc'].size(0), 1).type_as(bat['loc'])
+                    .repeat(bs, 1).type_as(bat['loc'])
 
                 tw_right = bat_tw_right - torch.gather(next_duration, 1, bat['type'])
                 tw_right = torch.cat((torch.full_like(tw_right[:, :1], 1441), tw_right), dim=1)
@@ -63,41 +64,39 @@ def rollout(model, dataset, opts):
                 tw_left = torch.cat((torch.zeros_like(tw_left[:, :1]), tw_left), dim=1)
 
                 duration = torch.tensor(model.fleet_info['duration'][f]) \
-                    .repeat(bat['loc'].size(0), 1).type_as(bat['loc'])
+                    .repeat(bs, 1).type_as(bat['loc'])
 
                 if f == 1:
-                    mask = (need == 1) | (need == 9)  # 1单 + 1,6组合
+                    fmask = (need == 1) | (need == 9)
                 elif f == 2:
-                    mask = (need == 2) | (need == 7)  # 2单 + 2,3组合
+                    fmask = (need == 2) | (need == 7)
                 elif f == 3:
-                    mask = (need == 3) | (need == 7)  # 3单 + 2,3组合 #
+                    fmask = (need == 3) | (need == 7)
                 elif f == 4:
-                    mask = (need == 4) | (need == 8)  # 4单 + 4,5组合
+                    fmask = (need == 4) | (need == 8)
                 elif f == 5:
-                    mask = (need == 5) | (need == 8)  # 5单 + 4,5组合 #
+                    fmask = (need == 5) | (need == 8)
                 elif f == 6:
-                    mask = (need == 6) | (need == 9)  # 6单 + 1,6组合 ##
+                    fmask = (need == 6) | (need == 9)
                 else:
-                    mask = (need == f)  # 其他预留
+                    fmask = (need == f)
 
-                # 滤掉登机口节点
                 tw_right_filtered = tw_right.clone()
-                tw_right_filtered[:, 1:] = tw_right[:, 1:] * mask.type_as(tw_right).float()
+                tw_right_filtered[:, 1:] = tw_right[:, 1:] * fmask.type_as(tw_right).float()
 
                 tw_left_filtered = tw_left.clone()
-                tw_left_filtered[:, 1:] = tw_left[:, 1:] * mask.type_as(tw_left).float()
+                tw_left_filtered[:, 1:] = tw_left[:, 1:] * fmask.type_as(tw_left).float()
 
-                # need掩码
                 need_filtered = need.clone()
-                need_filtered = need_filtered * mask.type_as(need).float()
+                need_filtered = need_filtered * fmask.type_as(need).float()
 
                 fleet_bat = {
                     'loc': bat['loc'],
-                    'distance': model.distance.expand(bat['loc'].size(0), len(model.distance)),
+                    'distance': model.distance.expand(bs, len(model.distance)),
                     'duration': torch.gather(duration, 1, bat['type']),
                     'tw_right': tw_right_filtered,
                     'tw_left': tw_left_filtered,
-                    'fleet': torch.full((bat['loc'].size(0), 1), f - 1).type_as(bat['loc']),
+                    'fleet': torch.full((bs, 1), f - 1).type_as(bat['loc']),
                     'need': need_filtered,
                 }
 
@@ -105,33 +104,16 @@ def rollout(model, dataset, opts):
                     model.pre_tw = None
 
                 with torch.no_grad():
-                    # print(f"fleet {f}")
-                    fleet_cost, _, serve_time = model(move_to(fleet_bat, opts.device))
-                bat_cost.append(fleet_cost.data.cpu().view(-1, 1))
-
-                # 这个是在double service中根据优先级更新bat_tw_left的，暂时不用
-                # # 获取下一个阶段的索引
-                # next_stage = model.fleet_info['precedence'][f] + 1
-                # # 当前阶段实际服务的节点 mask（跳过 depot，即从第 1 列开始）
-                # real_mask = mask.to(opts.device) # [batch_size, graph_size]
-                # # 旧的 tw_left 值
-                # prev_tw_left = bat_tw_left[next_stage]  # [batch_size, graph_size]
-                # # 当前 serve_time（从第 1 列开始）
-                # cur_serve_time = serve_time[:, 1:]  # [batch_size, graph_size]
-                # print(f"cur_serve_time: {cur_serve_time[:5]}")
-                # # 只更新被服务节点的时间窗
-                # updated_tw_left = torch.where(real_mask, torch.max(prev_tw_left, cur_serve_time), prev_tw_left)
-                # # 覆盖更新
-                # bat_tw_left[next_stage] = updated_tw_left
+                    f1, f2, _, serve_time = model(move_to(fleet_bat, opts.device), lambda_vector=lv)
+                scalarized_cost = torch.max(lv[:, 0] * f1, lv[:, 1] * f2)
+                bat_cost.append(scalarized_cost.data.cpu().view(-1, 1))
 
                 next_stage = model.fleet_info['precedence'][f] + 1
-                mask = mask.to(opts.device)  # [batch_size, graph_size]
+                fmask = fmask.to(opts.device)
                 if f == 1:
-                    # f=1 时的特殊逻辑：不加10
-                    bat_tw_left[next_stage] = torch.where(mask, serve_time[:, 1:], bat_tw_left[next_stage])
+                    bat_tw_left[next_stage] = torch.where(fmask, serve_time[:, 1:], bat_tw_left[next_stage])
                 else:
-                    # 其他情况的原有逻辑：加10
-                    bat_tw_left[next_stage] = torch.where(mask, serve_time[:, 1:] + 10, bat_tw_left[next_stage])
+                    bat_tw_left[next_stage] = torch.where(fmask, serve_time[:, 1:] + 10, bat_tw_left[next_stage])
 
             bat_cost = torch.cat(bat_cost, 1)
             cost.append(bat_cost)
@@ -239,118 +221,109 @@ def train_epoch(model, optimizer, baseline, lr_scheduler, epoch, val_dataset, pr
 
     lr_scheduler.step()  # 更新学习率
 
-# === 训练 AGH 批次 ===
 def train_batch_agh(model, optimizer, baseline, epoch, batch_id, step, batch, tb_logger, opts):
-    """训练 AGH 批次，使用 REINFORCE 优化多车队路径。
-    - model: AttentionModel 实例
-    - optimizer: 优化器
-    - baseline: 基线对象
-    - epoch, batch_id, step: 训练进度
-    - batch: 批次数据
-    - tb_logger: TensorBoard 日志记录器
-    - opts: 配置选项
-    """
-    x, bl_val = baseline.unwrap_batch(batch)  # 解包数据和基线值
-    # print(x.keys(),x)
-    assert bl_val is not None
-    x = move_to(x, opts.device)  # 移动到设备
-    bl_val = move_to(bl_val, opts.device)
+    """训练 AGH 批次：多目标 REINFORCE，每 batch 采样一个 lambda 权重向量。"""
+    x, _ = baseline.unwrap_batch(batch)
+    x = move_to(x, opts.device)
 
-    set_decode_type(model, "sampling")  # 使用采样解码
-    # 初始化时间窗口
-    bat_tw_left = x['arrival'].repeat(len(model.fleet_info['next_duration']) + 1, 1, 1) # 全局时间窗口左边界
-    bat_tw_right = x['departure'] # 全局时间窗口右边界
+    set_decode_type(model, "sampling")
+
+    bs = x['loc'].size(0)
+
+    lam = torch.rand(bs, 1, device=opts.device)
+    lambda_vector = torch.cat([lam, 1 - lam], dim=1)  # [batch_size, 2]
+
+    bat_tw_left = x['arrival'].repeat(len(model.fleet_info['next_duration']) + 1, 1, 1)
+    bat_tw_right = x['departure']
     need = x['need']
-    fleet_cost_together, log_likelihood_together, fleet_cost_list, log_likelihood_list = None, None, [], []
 
-    for f in model.fleet_info['order']:  # 按车队优先级
-        # print(f"train_batch_agh下 车队: {f}")
-        # 构造车队输入
-        # print(model.fleet_info['precedence'][f])
+    total_f1 = torch.zeros(bs, device=opts.device)
+    total_f2 = torch.zeros(bs, device=opts.device)
+    log_likelihood_together = torch.zeros(bs, device=opts.device)
+    fleet_cost_list = []
+    log_likelihood_list = []
+
+    for f in model.fleet_info['order']:
         next_duration = torch.tensor(model.fleet_info['next_duration'][model.fleet_info['precedence'][f]],
-                                    device=x['type'].device).repeat(x['loc'].size(0), 1)
+                                    device=x['type'].device).repeat(bs, 1)
         tw_right = bat_tw_right - torch.gather(next_duration, 1, x['type'])
-        # torch.gather(next_duration, 1, x['type'])，从 next_duration 中沿 dim=1（类型维度）根据 x['type'] 提取值
-        tw_right = torch.cat((torch.full_like(tw_right[:, :1], 1441), tw_right), dim=1)# 添加车库时间窗
+        tw_right = torch.cat((torch.full_like(tw_right[:, :1], 1441), tw_right), dim=1)
 
-        tw_left = bat_tw_left[model.fleet_info['precedence'][f]]# 单个车队时间窗左边界=全局时间窗口左边界
-        tw_left = torch.cat((torch.zeros_like(tw_left[:, :1]), tw_left), dim=1)# 添加车队时间窗
-        duration = torch.tensor(model.fleet_info['duration'][f], device=x['type'].device).repeat(x['loc'].size(0), 1)
+        tw_left = bat_tw_left[model.fleet_info['precedence'][f]]
+        tw_left = torch.cat((torch.zeros_like(tw_left[:, :1]), tw_left), dim=1)
+        duration = torch.tensor(model.fleet_info['duration'][f], device=x['type'].device).repeat(bs, 1)
 
         if f == 1:
-            mask = (need == 1) | (need == 9)  # 1单 + 1,6组合
+            fmask = (need == 1) | (need == 9)
         elif f == 2:
-            mask = (need == 2) | (need == 7)  # 2单 + 2,3组合
+            fmask = (need == 2) | (need == 7)
         elif f == 3:
-            mask = (need == 3) | (need == 7)  # 3单 + 2,3组合#
+            fmask = (need == 3) | (need == 7)
         elif f == 4:
-            mask = (need == 4) | (need == 8)  # 4单 + 4,5组合
+            fmask = (need == 4) | (need == 8)
         elif f == 5:
-            mask = (need == 5) | (need == 8)  # 5单 + 4,5组合#
+            fmask = (need == 5) | (need == 8)
         elif f == 6:
-            mask = (need == 6) | (need == 9)  # 6单 + 1,6组合#
+            fmask = (need == 6) | (need == 9)
         else:
-            mask = (need == f)  # 其他预留
+            fmask = (need == f)
 
-        # 滤掉登机口节点
         tw_right_filtered = tw_right.clone()
-        tw_right_filtered[:, 1:] = tw_right[:, 1:] * mask.float()
+        tw_right_filtered[:, 1:] = tw_right[:, 1:] * fmask.float()
 
         tw_left_filtered = tw_left.clone()
-        tw_left_filtered[:, 1:] = tw_left[:, 1:] * mask.float()
+        tw_left_filtered[:, 1:] = tw_left[:, 1:] * fmask.float()
 
-        # need掩码
         need_filtered = need.clone()
-        need_filtered = need_filtered * mask.type_as(need).float()
-
+        need_filtered = need_filtered * fmask.type_as(need).float()
 
         fleet_bat = {'loc': x['loc'],
-                     'distance': model.distance.expand(x['loc'].size(0), len(model.distance)),
+                     'distance': model.distance.expand(bs, len(model.distance)),
                      'duration': torch.gather(duration, 1, x['type']),
                      'tw_right': tw_right_filtered,
                      'tw_left': tw_left_filtered,
-                     'fleet': torch.full((x['loc'].size(0), 1), f - 1),
+                     'fleet': torch.full((bs, 1), f - 1),
                      'need': need_filtered,
                      }
 
         if model.rnn_time:
-            model.pre_tw = None  # 重置 RNN 隐藏状态
+            model.pre_tw = None
 
-        # 前向传播
-        # print(f"fleet {f}")
-        fleet_cost, log_likelihood, serve_time = model(move_to(fleet_bat, opts.device))# 返回的是车队距离成本、对数似然、车队服务时间
+        f1, f2, log_likelihood, serve_time = model(move_to(fleet_bat, opts.device), lambda_vector=lambda_vector)
 
-        # 收集成本和对数似然
+        fleet_cost = torch.max(lambda_vector[:, 0] * f1, lambda_vector[:, 1] * f2)
+
         fleet_cost_list.append(fleet_cost)
         log_likelihood_list.append(log_likelihood)
 
-        if fleet_cost_together is None:
-            fleet_cost_together, log_likelihood_together = fleet_cost, log_likelihood
-        else:
-            fleet_cost_together = fleet_cost_together + fleet_cost
-            log_likelihood_together = log_likelihood_together + log_likelihood
+        total_f1 += f1
+        total_f2 += f2
+        log_likelihood_together += log_likelihood
 
         next_stage = model.fleet_info['precedence'][f] + 1
-        mask = mask.to(opts.device)  # [batch_size, graph_size]
+        fmask = fmask.to(opts.device)
         if f == 1:
-            # f=1 时的特殊逻辑：不加10
-            bat_tw_left[next_stage] = torch.where(mask, serve_time[:, 1:], bat_tw_left[next_stage])
+            bat_tw_left[next_stage] = torch.where(fmask, serve_time[:, 1:], bat_tw_left[next_stage])
         else:
-            # 其他情况的原有逻辑：加10
-            bat_tw_left[next_stage] = torch.where(mask, serve_time[:, 1:] + 10, bat_tw_left[next_stage])
+            bat_tw_left[next_stage] = torch.where(fmask, serve_time[:, 1:] + 10, bat_tw_left[next_stage])
 
-    # 计算 REINFORCE 损失
-    loss = ((fleet_cost_list[0] - bl_val[:, 0]) * log_likelihood_list[0]).mean()
+    # Baseline: greedy rollout with the SAME lambda_vector
+    bl_cost_list = baseline.eval_agh(x, model.fleet_info, model.distance, lambda_vector, opts)
+
+    model.train()
+    set_decode_type(model, "sampling")
+
+    loss = ((fleet_cost_list[0] - bl_cost_list[0]) * log_likelihood_list[0]).mean()
     for i in range(1, len(fleet_cost_list)):
-        loss += ((fleet_cost_list[i] - bl_val[:, i]) * log_likelihood_list[i]).mean()
-    loss = loss / len(fleet_cost_list)  # 平均损失
+        loss += ((fleet_cost_list[i] - bl_cost_list[i]) * log_likelihood_list[i]).mean()
+    loss = loss / len(fleet_cost_list)
 
     optimizer.zero_grad()
-    loss.backward()  # 反向传播
-    grad_norms = clip_grad_norms(optimizer.param_groups, opts.max_grad_norm)  # 裁剪梯度
-    optimizer.step()  # 更新参数
+    loss.backward()
+    grad_norms = clip_grad_norms(optimizer.param_groups, opts.max_grad_norm)
+    optimizer.step()
 
-    # 记录日志
+    fleet_cost_together = torch.max(lambda_vector[:, 0] * total_f1, lambda_vector[:, 1] * total_f2)
     if step % int(opts.log_step) == 0:
         log_values(fleet_cost_together, grad_norms, epoch, batch_id, step, log_likelihood_together, loss, 0, tb_logger, opts)
 
