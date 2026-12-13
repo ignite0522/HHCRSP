@@ -1,3 +1,31 @@
+# HHC · DRL for Routing & Scheduling — 研究笔记
+
+> ## 📄 相关发表 / Related publication
+>
+> **Deep reinforcement learning for home health care routing and scheduling problem with interdependent services**
+>
+> Yaoxin Wu, **Yuwei Gu**, Ping He, Rong Cheng, Lu Zhang, Yingqian Zhang, Zhiguang Cao
+>
+> *Transportation Research Part E: Logistics and Transportation Review*, Volume 218, February 2027, Article 105376
+>
+> DOI: [10.1016/j.tre.2026.105376](https://doi.org/10.1016/j.tre.2026.105376)
+
+```bibtex
+@article{wu2027hhcrsp,
+  title   = {Deep reinforcement learning for home health care routing and scheduling problem with interdependent services},
+  author  = {Wu, Yaoxin and Gu, Yuwei and He, Ping and Cheng, Rong and Zhang, Lu and Zhang, Yingqian and Cao, Zhiguang},
+  journal = {Transportation Research Part E: Logistics and Transportation Review},
+  volume  = {218},
+  pages   = {105376},
+  year    = {2027},
+  doi     = {10.1016/j.tre.2026.105376}
+}
+```
+
+> 说明：本仓库是 AGH（机场地勤调度）项目的代码基础与实验笔记；作者同期将相关的深度强化学习路径与调度方法扩展到居家护理场景（HHCRSP，考虑服务相互依赖）并发表了上述论文。
+
+---
+
 # AGH_机场调度
 
 ## 前言
