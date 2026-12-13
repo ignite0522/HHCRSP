@@ -14,7 +14,7 @@
 >
 > Volume 218, February 2027, Article 105376
 >
-> [![ScienceDirect 论文页面：论文标题、作者名单、期刊卷号及 DOI](docs/images/tre-publication.png)](https://doi.org/10.1016/j.tre.2026.105376)
+> [![ScienceDirect 论文页面完整截图，含作者名单、期刊信息及 Highlights](docs/images/tre-publication-full.png)](https://doi.org/10.1016/j.tre.2026.105376)
 >
 > DOI: [10.1016/j.tre.2026.105376](https://doi.org/10.1016/j.tre.2026.105376)
 >
