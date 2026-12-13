@@ -2,13 +2,21 @@
 
 > ## 📄 相关发表 / Related publication
 >
+> **本人有幸作为第二作者，在交通运输与物流领域顶级期刊（Top 期刊）上发表研究论文一篇：**
+>
 > **Deep reinforcement learning for home health care routing and scheduling problem with interdependent services**
 >
 > Yaoxin Wu, **Yuwei Gu**, Ping He, Rong Cheng, Lu Zhang, Yingqian Zhang, Zhiguang Cao
 >
-> *Transportation Research Part E: Logistics and Transportation Review*, Volume 218, February 2027, Article 105376
+> *Transportation Research Part E: Logistics and Transportation Review*
+>
+> JCR Q1 · 中科院一区 Top · SCIE/SSCI 双检索 · 影响因子 ≈ 9.3
+>
+> Volume 218, February 2027, Article 105376
 >
 > DOI: [10.1016/j.tre.2026.105376](https://doi.org/10.1016/j.tre.2026.105376)
+>
+> **论文简介**：针对居家护理路径与调度问题（HHCRSP）中服务相互依赖（双人同时上门／先后上门）与时间窗约束的难点，提出基于深度强化学习的求解框架——将问题分解为按服务类型排序的子 VRP，用编码器–解码器策略网络依次构造路径；在 50/100 规模以及 200/300 规模泛化、不同时间窗分布与动态实时场景下，均优于 CPLEX 与各类元启发式、构造启发式基线。
 
 ```bibtex
 @article{wu2027hhcrsp,
